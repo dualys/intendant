@@ -14,6 +14,24 @@ fn reason_text(reason: &Reason) -> String {
     }
 }
 
+/// Courte phrase pour une notification. Une tâche privée n'affiche jamais son titre.
+pub fn reminder_message(entry: &RankedTask) -> String {
+    let name = if entry.task.is_private {
+        "un ouvrage que vous avez voulu discret".to_owned()
+    } else {
+        format!("« {} »", entry.task.title)
+    };
+    // L'échéance et la négligence parlent plus que la simple importance.
+    let reason = entry
+        .reasons
+        .iter()
+        .find(|reason| !matches!(reason, Reason::HighPriority))
+        .or(entry.reasons.first())
+        .map(reason_text)
+        .unwrap_or_else(|| "il mérite votre attention".to_owned());
+    format!("Messire, {name} : {reason}. Si cela vous agrée, jetez-y un œil.")
+}
+
 /// Rédige le conseil du jour. Les titres privés ne sont jamais envoyés à un
 /// service externe : ce texte est produit uniquement en local.
 pub fn daily_briefing(ranked: &[RankedTask]) -> String {

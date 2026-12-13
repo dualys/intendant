@@ -18,7 +18,7 @@ pub struct TaskInfo {
     pub priority: i16,
     pub due_at: Option<DateTime<Utc>>,
     pub updated_at: DateTime<Utc>,
-    /// Servira à exclure la tâche de tout envoi à un service externe (Gemini).
+    /// Sert à masquer le titre dans les notifications.
     #[allow(dead_code)]
     pub is_private: bool,
 }

@@ -4,34 +4,15 @@ API locale du majordome personnel.
 
 ## Démarrage
 
-Installez Rust, puis lancez le serveur avec `cargo run`. Sans clé, il démarre en
-mode `local` : les priorités et les conseils sont calculés sur votre machine.
+Installez Rust, puis lancez le serveur avec `cargo run`. Tout est calculé sur
+votre machine : priorités, conseils et mémoire associative.
 
-Une clé API Gemini ([Google AI Studio](https://aistudio.google.com/apikey)) est
-**facultative**. Si la variable d'environnement `GEMINI_API_KEY` est définie, le
-mode devient `gemini` ; si elle est définie mais vide, le serveur refuse de
-démarrer. Ne placez pas la clé dans le code ni dans un fichier versionné.
-Le mode actif est visible sur `/api/assistant`.
-
-Dans Bash, pour saisir la clé sans l'afficher :
-
-```bash
-read -rs -p 'Clé API Gemini : ' GEMINI_API_KEY
-echo
-export GEMINI_API_KEY
-cargo run
-unset GEMINI_API_KEY
-```
-
-Dans Fish :
-
-```fish
-read --silent --prompt-str 'Clé API Gemini : ' gemini_key
-set -gx GEMINI_API_KEY $gemini_key
-set -e gemini_key
-cargo run
-set -e GEMINI_API_KEY
-```
+La mémoire repose sur [Kōgnitara](../klm) (dépôt voisin `klm`, aucun appel
+réseau). Projets, ouvrages et souvenirs lui sont enseignés ; quand une phrase
+n'est pas une commande connue, le majordome répond « Cela me rappelle… » avec
+les éléments évoqués. L'état est conservé dans
+`~/.local/share/intendant/kognitara.json` (ou `$XDG_DATA_HOME/intendant/`,
+ou `INTENDANT_MIND_FILE`). Le mode actif, `klm`, est visible sur `/api/assistant`.
 
 Le serveur écoute uniquement sur `127.0.0.1:1914`. Pour vérifier qu'il
 fonctionne, dans un autre terminal :
@@ -40,8 +21,7 @@ fonctionne, dans un autre terminal :
 curl http://127.0.0.1:1914/api/health
 ```
 
-Le serveur ne valide pas la clé auprès de Gemini et n'appelle pas encore son
-API. Il exige `DATABASE_URL` (variable d'environnement ou fichier `.env`,
+Le serveur exige `DATABASE_URL` (variable d'environnement ou fichier `.env`,
 ignoré par Git) et la migration appliquée. Sans mot de passe dans l'URL,
 PostgreSQL utilise `PGPASSWORD` (voir plus bas).
 
@@ -50,7 +30,28 @@ Routes disponibles :
 - `GET/POST /api/projects` : lister ou créer un projet (`name`, `description`, `due_at`, `is_private`) ;
 - `GET/POST /api/tasks` : lister ou créer une tâche (`title`, `project_id`, `priority` 0-3, `due_at`, `is_private`) ;
 - `PATCH /api/tasks/{id}` : modifier `title`, `status` (`todo`, `in_progress`, `done`, `cancelled`) ou `priority` ;
-- `GET /api/briefing` : conseil du jour, calculé localement à partir des priorités.
+- `GET /api/briefing` : conseil du jour, calculé localement à partir des priorités ;
+- `POST /api/assistant/message` (`{"message": "..."}`) : comprend le français courant, sans IA externe.
+  Exemples : « ajoute écrire l'article pour vendredi, urgent dans le projet Blog »,
+  « rappelle-moi de payer le loyer dans 3 jours », « j'ai terminé l'article »,
+  « suis-je à jour ? ». Dates reconnues : aujourd'hui, demain, après-demain, un jour de
+  la semaine, « dans N jours/semaines », `jj/mm`.
+
+- `GET /api/memories` : souvenirs enregistrés (« souviens-toi que… », « que sais-tu de moi ? ») ;
+- `GET/PATCH /api/settings` : rappels de nuit (`night_notifications_enabled`) et délai minimal
+  entre deux rappels (`min_interval_minutes`). On peut aussi dire « désactive les rappels de nuit ».
+
+Les échanges du dialogue sont conservés dans les tables `conversations` et `messages`.
+
+## Rappels
+
+Toutes les minutes, le serveur choisit s'il doit rappeler une tâche (en retard, échéance proche,
+délaissée ou très importante) et envoie une notification bureau avec `notify-send`
+(paquet `libnotify`). Les rappels respectent le délai minimal, un délai plus long pour une même
+tâche (au moins 3 h) et le silence de 22 h à 7 h si les rappels de nuit sont désactivés. Une
+tâche privée n'affiche pas son titre. `INTENDANT_NO_REMINDERS=1` coupe cette boucle.
+
+Le port se change avec `INTENDANT_PORT` (le serveur reste local).
 
 ## Base de données
 
@@ -61,8 +62,8 @@ Les rappels nocturnes sont activés par défaut et l'intervalle minimal entre
 notifications est initialisé à 60 minutes ; ces réglages pourront être modifiés.
 
 Le marqueur `is_private` prépare le mode privé : il ne chiffre pas les données
-et n'empêche pas à lui seul un envoi à Gemini. L'API devra exclure les projets
-privés et leurs données associées avant tout appel à un service externe.
+et ne sert qu'à masquer le titre dans les notifications. Rien ne quitte la
+machine.
 Les dates `updated_at` sont mises à jour par l'API lors des modifications.
 La suppression d'un projet est bloquée tant que des tâches ou souvenirs y sont
 liés ; supprimer une tâche ou un projet supprime ses rappels associés.

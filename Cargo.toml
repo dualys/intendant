@@ -1,0 +1,8 @@
+[package]
+name = "intendant"
+version = "0.1.0"
+edition = "2024"
+description = "A personal AI assistant that helps organize tasks and projects."
+license = "AGPL-3.0-or-later"
+repository = "https://github.com/dualys/intendant"
+[dependencies]

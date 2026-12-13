@@ -137,11 +137,23 @@ struct NewTask {
     due_at: Option<DateTime<Utc>>,
 }
 
+fn deserialize_nullable<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Some)
+}
+
 #[derive(Debug, Deserialize)]
 struct TaskUpdate {
     title: Option<String>,
     status: Option<String>,
     priority: Option<i16>,
+    #[serde(default, deserialize_with = "deserialize_nullable")]
+    project_id: Option<Option<i64>>,
+    #[serde(default, deserialize_with = "deserialize_nullable")]
+    due_at: Option<Option<DateTime<Utc>>>,
 }
 
 #[derive(AsChangeset)]
@@ -150,6 +162,8 @@ struct TaskChanges {
     title: Option<String>,
     status: Option<String>,
     priority: Option<i16>,
+    project_id: Option<Option<i64>>,
+    due_at: Option<Option<DateTime<Utc>>>,
     completed_at: Option<Option<DateTime<Utc>>>,
     updated_at: DateTime<Utc>,
 }
@@ -234,6 +248,8 @@ async fn update_task(
         title: update.title,
         status: update.status,
         priority: update.priority,
+        project_id: update.project_id,
+        due_at: update.due_at,
         completed_at,
         updated_at: now,
     };
@@ -244,6 +260,19 @@ async fn update_task(
                 .returning(Task::as_returning())
                 .get_result(conn)?,
         ))
+    })
+    .await
+}
+
+async fn delete_task(
+    State(pool): State<DbPool>,
+    Path(id): Path<i64>,
+) -> Result<StatusCode, ApiError> {
+    with_db(pool, move |conn| {
+        diesel::delete(tasks::table.find(id))
+            .returning(tasks::id)
+            .get_result::<i64>(conn)?;
+        Ok(StatusCode::NO_CONTENT)
     })
     .await
 }
@@ -621,9 +650,27 @@ pub fn routes() -> Router<DbPool> {
     Router::new()
         .route("/api/projects", get(list_projects).post(create_project))
         .route("/api/tasks", get(list_tasks).post(create_task))
-        .route("/api/tasks/{id}", patch(update_task))
+        .route("/api/tasks/{id}", patch(update_task).delete(delete_task))
         .route("/api/briefing", get(briefing))
         .route("/api/assistant/message", post(assistant_message))
         .route("/api/memories", get(list_memories))
         .route("/api/settings", get(get_settings).patch(update_settings))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::TaskUpdate;
+
+    #[test]
+    fn task_update_distinguishes_omitted_fields_from_null_values() {
+        let omitted: TaskUpdate = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert_eq!(omitted.project_id, None);
+        assert_eq!(omitted.due_at, None);
+
+        let cleared: TaskUpdate =
+            serde_json::from_value(serde_json::json!({"project_id": null, "due_at": null}))
+                .unwrap();
+        assert_eq!(cleared.project_id, Some(None));
+        assert_eq!(cleared.due_at, Some(None));
+    }
 }

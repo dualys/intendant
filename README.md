@@ -29,7 +29,8 @@ Routes disponibles :
 
 - `GET/POST /api/projects` : lister ou créer un projet (`name`, `description`, `due_at`, `is_private`) ;
 - `GET/POST /api/tasks` : lister ou créer une tâche (`title`, `project_id`, `priority` 0-3, `due_at`, `is_private`) ;
-- `PATCH /api/tasks/{id}` : modifier `title`, `status` (`todo`, `in_progress`, `done`, `cancelled`) ou `priority` ;
+- `PATCH /api/tasks/{id}` : modifier `title`, `status` (`todo`, `in_progress`, `done`, `cancelled`), `priority`, `project_id` ou `due_at` ;
+- `DELETE /api/tasks/{id}` : supprimer une tâche et ses rappels associés ;
 - `GET /api/briefing` : conseil du jour, calculé localement à partir des priorités ;
 - `POST /api/assistant/message` (`{"message": "..."}`) : comprend le français courant, sans IA externe.
   Exemples : « ajoute écrire l'article pour vendredi, urgent dans le projet Blog »,

@@ -11,7 +11,7 @@ axum = "0.8"
 chrono = { version = "0.4.46", default-features = false, features = ["clock", "serde", "std"] }
 diesel = { version = "2.4.1", features = ["postgres", "r2d2", "chrono"] }
 dotenvy = "0.15.7"
-klm = { version = "0.3.0", path = "../klm", default-features = false, features = ["std"] }
+klm = "0.2.8"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread"] }

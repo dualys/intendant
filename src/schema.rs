@@ -53,6 +53,18 @@ diesel::table! {
 }
 
 diesel::table! {
+    quarterly_goals (id) {
+        id -> Int8,
+        project_id -> Int8,
+        year -> Int4,
+        quarter -> Int2,
+        content -> Text,
+        created_at -> Timestamptz,
+        updated_at -> Timestamptz,
+    }
+}
+
+diesel::table! {
     reminders (id) {
         id -> Int8,
         project_id -> Nullable<Int8>,
@@ -77,11 +89,13 @@ diesel::table! {
         completed_at -> Nullable<Timestamptz>,
         created_at -> Timestamptz,
         updated_at -> Timestamptz,
+        carry_day_offset -> Nullable<Int2>,
     }
 }
 
 diesel::joinable!(memories -> projects (project_id));
 diesel::joinable!(messages -> conversations (conversation_id));
+diesel::joinable!(quarterly_goals -> projects (project_id));
 diesel::joinable!(reminders -> projects (project_id));
 diesel::joinable!(reminders -> tasks (task_id));
 diesel::joinable!(tasks -> projects (project_id));
@@ -92,6 +106,7 @@ diesel::allow_tables_to_appear_in_same_query!(
     messages,
     notification_settings,
     projects,
+    quarterly_goals,
     reminders,
     tasks,
 );

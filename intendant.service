@@ -1,0 +1,14 @@
+[Unit]
+Description=The majordome api
+After=network.target
+Wants=network-online.target
+
+[Service]
+Restart=always
+Type=simple
+WorkingDirectory=intendant
+ExecStart=intendant --target-dir target/quarterly
+Environment='PGPASSWORD=' 'DATABASE_URL=postgresql://intendant@127.0.0.1:5432/intendant'
+
+[Install]
+WantedBy=multi-user.target

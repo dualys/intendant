@@ -28,6 +28,10 @@ PostgreSQL utilise `PGPASSWORD` (voir plus bas).
 Routes disponibles :
 
 - `GET/POST /api/projects` : lister ou créer un projet (`name`, `description`, `due_at`, `is_private`) ;
+- `PATCH /api/projects/{id}` : modifier ou effacer la `description` d'un projet ;
+- `GET /api/project-goals` : objectifs des quatre trimestres de l'année civile courante et période actuelle ;
+- `GET /api/projects/{id}/quarter-goals` : historique des objectifs d'un projet ;
+- `PUT /api/projects/{id}/quarter-goal` : enregistrer les objectifs (`year`, `quarter`, `content`) d'un trimestre de l'année courante ;
 - `GET/POST /api/tasks` : lister ou créer une tâche (`title`, `project_id`, `priority` 0-3, `due_at`, `is_private`) ;
 - `PATCH /api/tasks/{id}` : modifier `title`, `status` (`todo`, `in_progress`, `done`, `cancelled`), `priority`, `project_id` ou `due_at` ;
 - `DELETE /api/tasks/{id}` : supprimer une tâche et ses rappels associés ;
@@ -43,6 +47,14 @@ Routes disponibles :
   entre deux rappels (`min_interval_minutes`). On peut aussi dire « désactive les rappels de nuit ».
 
 Les échanges du dialogue sont conservés dans les tables `conversations` et `messages`.
+Une nouvelle tâche doit avoir une échéance dans le trimestre civil courant ou un
+trimestre suivant de l'année civile, selon le fuseau local du serveur. Cette
+règle s'applique aussi à l'assistant. Les anciennes tâches sans échéance restent
+inchangées. Au début d'un trimestre, les tâches datées non terminées sont
+reportées au trimestre courant, à la même position en jours dans le trimestre,
+limitée au dernier jour s'il est plus court. Le report est exécuté au démarrage
+et chaque minute, même si les notifications sont désactivées. Les objectifs
+précédents restent enregistrés.
 
 ## Rappels
 
@@ -57,7 +69,8 @@ Le port se change avec `INTENDANT_PORT` (le serveur reste local).
 ## Base de données
 
 Les migrations Diesel créent les tables `projects`, `tasks`, `conversations`,
-`messages`, `memories`, `reminders` et `notification_settings`. Les tâches
+`messages`, `memories`, `reminders`, `notification_settings` et
+`quarterly_goals`. Les tâches
 peuvent exister sans projet. Les rappels concernent un projet ou une tâche.
 Les rappels nocturnes sont activés par défaut et l'intervalle minimal entre
 notifications est initialisé à 60 minutes ; ces réglages pourront être modifiés.

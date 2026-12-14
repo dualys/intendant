@@ -7,7 +7,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, patch, post},
 };
-use chrono::{DateTime, Local, Utc};
+use chrono::{DateTime, Datelike, Days, Local, NaiveDate, TimeZone, Utc};
 use diesel::{
     prelude::*,
     r2d2::{ConnectionManager, Pool},
@@ -21,7 +21,9 @@ use crate::{
     command::{Command, describe_date, fold, parse},
     mind::{self, Kind},
     priority::{RankedTask, TaskInfo, TaskStatus, rank_tasks},
-    schema::{conversations, memories, messages, notification_settings, projects, tasks},
+    schema::{
+        conversations, memories, messages, notification_settings, projects, quarterly_goals, tasks,
+    },
 };
 
 pub type DbPool = Pool<ConnectionManager<PgConnection>>;
@@ -123,6 +125,7 @@ struct Task {
     completed_at: Option<DateTime<Utc>>,
     created_at: DateTime<Utc>,
     updated_at: DateTime<Utc>,
+    carry_day_offset: Option<i16>,
 }
 
 #[derive(Debug, Deserialize, Insertable)]
@@ -165,6 +168,7 @@ struct TaskChanges {
     project_id: Option<Option<i64>>,
     due_at: Option<Option<DateTime<Utc>>>,
     completed_at: Option<Option<DateTime<Utc>>>,
+    carry_day_offset: Option<Option<i16>>,
     updated_at: DateTime<Utc>,
 }
 
@@ -176,6 +180,104 @@ fn parse_status(value: &str) -> Option<TaskStatus> {
         "cancelled" => Some(TaskStatus::Cancelled),
         _ => None,
     }
+}
+
+fn quarter(date: NaiveDate) -> (i32, i16) {
+    (date.year(), ((date.month() - 1) / 3 + 1) as i16)
+}
+
+fn validate_task_due(due: Option<DateTime<Utc>>, today: NaiveDate) -> Result<(), ApiError> {
+    validate_task_date(
+        due.map(|date| date.with_timezone(&Local).date_naive()),
+        today,
+    )
+}
+
+fn validate_task_date(due: Option<NaiveDate>, today: NaiveDate) -> Result<(), ApiError> {
+    let Some(date) = due else {
+        return Err(ApiError::BadRequest(
+            "Une échéance est nécessaire pour planifier l'ouvrage.".to_owned(),
+        ));
+    };
+    if date.year() != today.year() || quarter(date) < quarter(today) {
+        return Err(ApiError::BadRequest(
+            "L'échéance doit être dans le trimestre en cours ou un trimestre suivant de cette année.".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn quarter_start(date: NaiveDate) -> NaiveDate {
+    NaiveDate::from_ymd_opt(date.year(), ((date.month() - 1) / 3) * 3 + 1, 1)
+        .expect("le début d'un trimestre est une date valide")
+}
+
+fn carried_date(offset: i16, today: NaiveDate) -> NaiveDate {
+    let start = quarter_start(today);
+    let next_quarter = if start.month() == 10 {
+        NaiveDate::from_ymd_opt(start.year() + 1, 1, 1)
+    } else {
+        NaiveDate::from_ymd_opt(start.year(), start.month() + 3, 1)
+    }
+    .expect("le début du trimestre suivant est une date valide");
+    let end = next_quarter
+        .pred_opt()
+        .expect("la fin du trimestre est une date valide");
+    start
+        .checked_add_days(Days::new(offset as u64))
+        .unwrap_or(end)
+        .min(end)
+}
+
+pub fn carry_unfinished(conn: &mut PgConnection, now: DateTime<Local>) -> Result<(), ApiError> {
+    let today = now.date_naive();
+    let start = Local
+        .from_local_datetime(&quarter_start(today).and_hms_opt(0, 0, 0).unwrap())
+        .earliest()
+        .ok_or_else(|| {
+            eprintln!("Impossible de déterminer le début local du trimestre.");
+            ApiError::Internal
+        })?
+        .with_timezone(&Utc);
+    conn.transaction::<(), ApiError, _>(|conn| {
+        let pending = tasks::table
+            .filter(tasks::status.eq_any(["todo", "in_progress"]))
+            .filter(tasks::due_at.lt(start))
+            .select((tasks::id, tasks::due_at, tasks::carry_day_offset))
+            .load::<(i64, Option<DateTime<Utc>>, Option<i16>)>(conn)?;
+        for (id, due, saved_offset) in pending {
+            let Some(due) = due else { continue };
+            let local = due.with_timezone(&Local);
+            let offset = saved_offset.unwrap_or_else(|| {
+                local
+                    .date_naive()
+                    .signed_duration_since(quarter_start(local.date_naive()))
+                    .num_days() as i16
+            });
+            let target = carried_date(offset, today).and_time(local.time());
+            let next = Local
+                .from_local_datetime(&target)
+                .earliest()
+                .ok_or_else(|| {
+                    eprintln!("Impossible de reporter l'échéance locale de la tâche {id}.");
+                    ApiError::Internal
+                })?
+                .with_timezone(&Utc);
+            diesel::update(
+                tasks::table
+                    .find(id)
+                    .filter(tasks::status.eq_any(["todo", "in_progress"]))
+                    .filter(tasks::due_at.eq(due)),
+            )
+            .set((
+                tasks::due_at.eq(next),
+                tasks::carry_day_offset.eq(Some(offset)),
+                tasks::updated_at.eq(Utc::now()),
+            ))
+            .execute(conn)?;
+        }
+        Ok(())
+    })
 }
 
 async fn list_projects(State(pool): State<DbPool>) -> Result<Json<Vec<Project>>, ApiError> {
@@ -204,8 +306,147 @@ async fn create_project(
     .await
 }
 
+#[derive(Deserialize)]
+struct ProjectUpdate {
+    #[serde(default, deserialize_with = "deserialize_nullable")]
+    description: Option<Option<String>>,
+}
+
+async fn update_project(
+    State(pool): State<DbPool>,
+    Path(id): Path<i64>,
+    Json(update): Json<ProjectUpdate>,
+) -> Result<Json<Project>, ApiError> {
+    let description = update
+        .description
+        .ok_or_else(|| ApiError::BadRequest("La description doit être fournie.".to_owned()))?;
+    let description = description.and_then(|value| {
+        let trimmed = value.trim().to_owned();
+        (!trimmed.is_empty()).then_some(trimmed)
+    });
+    with_db(pool, move |conn| {
+        Ok(Json(
+            diesel::update(projects::table.find(id))
+                .set((
+                    projects::description.eq(description),
+                    projects::updated_at.eq(Utc::now()),
+                ))
+                .returning(Project::as_returning())
+                .get_result(conn)?,
+        ))
+    })
+    .await
+}
+
+#[derive(Serialize, Queryable, Selectable)]
+#[diesel(table_name = quarterly_goals)]
+struct QuarterlyGoal {
+    id: i64,
+    project_id: i64,
+    year: i32,
+    quarter: i16,
+    content: String,
+    created_at: DateTime<Utc>,
+    updated_at: DateTime<Utc>,
+}
+
+#[derive(Serialize)]
+struct CurrentGoals {
+    year: i32,
+    quarter: i16,
+    goals: Vec<QuarterlyGoal>,
+}
+
+async fn list_current_goals(State(pool): State<DbPool>) -> Result<Json<CurrentGoals>, ApiError> {
+    let (year, quarter) = quarter(Local::now().date_naive());
+    with_db(pool, move |conn| {
+        let goals = quarterly_goals::table
+            .filter(quarterly_goals::year.eq(year))
+            .select(QuarterlyGoal::as_select())
+            .load(conn)?;
+        Ok(Json(CurrentGoals {
+            year,
+            quarter,
+            goals,
+        }))
+    })
+    .await
+}
+
+async fn list_project_goals(
+    State(pool): State<DbPool>,
+    Path(id): Path<i64>,
+) -> Result<Json<Vec<QuarterlyGoal>>, ApiError> {
+    with_db(pool, move |conn| {
+        projects::table
+            .find(id)
+            .select(projects::id)
+            .first::<i64>(conn)?;
+        let goals = quarterly_goals::table
+            .filter(quarterly_goals::project_id.eq(id))
+            .order((
+                quarterly_goals::year.desc(),
+                quarterly_goals::quarter.desc(),
+            ))
+            .select(QuarterlyGoal::as_select())
+            .load(conn)?;
+        Ok(Json(goals))
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+struct GoalInput {
+    year: i32,
+    quarter: i16,
+    content: String,
+}
+
+async fn save_current_goal(
+    State(pool): State<DbPool>,
+    Path(id): Path<i64>,
+    Json(input): Json<GoalInput>,
+) -> Result<Json<QuarterlyGoal>, ApiError> {
+    if input.year != Local::now().year() || !(1..=4).contains(&input.quarter) {
+        return Err(ApiError::BadRequest(
+            "Les objectifs doivent appartenir à un trimestre de l'année en cours.".to_owned(),
+        ));
+    }
+    let content = input.content.trim().to_owned();
+    if content.is_empty() {
+        return Err(ApiError::BadRequest(
+            "Indiquez au moins un objectif.".to_owned(),
+        ));
+    }
+    with_db(pool, move |conn| {
+        Ok(Json(
+            diesel::insert_into(quarterly_goals::table)
+                .values((
+                    quarterly_goals::project_id.eq(id),
+                    quarterly_goals::year.eq(input.year),
+                    quarterly_goals::quarter.eq(input.quarter),
+                    quarterly_goals::content.eq(&content),
+                ))
+                .on_conflict((
+                    quarterly_goals::project_id,
+                    quarterly_goals::year,
+                    quarterly_goals::quarter,
+                ))
+                .do_update()
+                .set((
+                    quarterly_goals::content.eq(&content),
+                    quarterly_goals::updated_at.eq(Utc::now()),
+                ))
+                .returning(QuarterlyGoal::as_returning())
+                .get_result(conn)?,
+        ))
+    })
+    .await
+}
+
 async fn list_tasks(State(pool): State<DbPool>) -> Result<Json<Vec<Task>>, ApiError> {
     with_db(pool, |conn| {
+        carry_unfinished(conn, Local::now())?;
         Ok(Json(
             tasks::table
                 .select(Task::as_select())
@@ -220,6 +461,7 @@ async fn create_task(
     State(pool): State<DbPool>,
     Json(new): Json<NewTask>,
 ) -> Result<(StatusCode, Json<Task>), ApiError> {
+    validate_task_due(new.due_at, Local::now().date_naive())?;
     with_db(pool, move |conn| {
         let task = diesel::insert_into(tasks::table)
             .values(&new)
@@ -244,16 +486,32 @@ async fn update_task(
             None => return Err(ApiError::BadRequest("Statut inconnu.".to_owned())),
         },
     };
-    let changes = TaskChanges {
+    let mut changes = TaskChanges {
         title: update.title,
         status: update.status,
         priority: update.priority,
         project_id: update.project_id,
         due_at: update.due_at,
         completed_at,
+        carry_day_offset: None,
         updated_at: now,
     };
+    if matches!(changes.due_at, Some(None)) {
+        return Err(ApiError::BadRequest(
+            "Une échéance est nécessaire pour planifier l'ouvrage.".to_owned(),
+        ));
+    }
     with_db(pool, move |conn| {
+        if let Some(Some(due)) = changes.due_at {
+            let existing = tasks::table
+                .find(id)
+                .select(tasks::due_at)
+                .first::<Option<DateTime<Utc>>>(conn)?;
+            if existing != Some(due) {
+                validate_task_due(Some(due), Local::now().date_naive())?;
+                changes.carry_day_offset = Some(None);
+            }
+        }
         Ok(Json(
             diesel::update(tasks::table.find(id))
                 .set(&changes)
@@ -296,16 +554,22 @@ async fn briefing(State(pool): State<DbPool>) -> Result<Json<Briefing>, ApiError
 }
 
 pub fn load_ranked(conn: &mut PgConnection) -> Result<Vec<RankedTask>, ApiError> {
+    carry_unfinished(conn, Local::now())?;
     let projects: HashMap<i64, (String, bool)> = projects::table
         .select((projects::id, projects::name, projects::is_private))
         .load::<(i64, String, bool)>(conn)?
         .into_iter()
         .map(|(id, name, private)| (id, (name, private)))
         .collect();
+    let current = quarter(Local::now().date_naive());
     let infos: Vec<TaskInfo> = tasks::table
         .select(Task::as_select())
         .load(conn)?
         .into_iter()
+        .filter(|task| {
+            task.due_at
+                .is_none_or(|due| quarter(due.with_timezone(&Local).date_naive()) <= current)
+        })
         .filter_map(|task| {
             let project = task.project_id.and_then(|id| projects.get(&id));
             Some(TaskInfo {
@@ -321,6 +585,28 @@ pub fn load_ranked(conn: &mut PgConnection) -> Result<Vec<RankedTask>, ApiError>
         })
         .collect();
     Ok(rank_tasks(&infos, Utc::now()))
+}
+
+pub fn spawn_quarter_rollover(pool: DbPool) {
+    tokio::spawn(async move {
+        loop {
+            let pool = pool.clone();
+            let result = tokio::task::spawn_blocking(move || {
+                let mut conn = pool.get().map_err(|error| {
+                    eprintln!("Connexion pour le report impossible : {error}");
+                    ApiError::Internal
+                })?;
+                carry_unfinished(&mut conn, Local::now())
+            })
+            .await;
+            match result {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => eprintln!("Report trimestriel impossible : {error:?}"),
+                Err(error) => eprintln!("Report trimestriel interrompu : {error}"),
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+        }
+    });
 }
 
 fn build_briefing(conn: &mut PgConnection) -> Result<Briefing, ApiError> {
@@ -397,6 +683,7 @@ fn run_command(conn: &mut PgConnection, command: Command, text: &str) -> Result<
             priority,
             project,
         } => {
+            validate_task_date(due, Local::now().date_naive())?;
             let mut opened = false;
             let project_id = match project {
                 None => None,
@@ -649,6 +936,13 @@ async fn update_settings(
 pub fn routes() -> Router<DbPool> {
     Router::new()
         .route("/api/projects", get(list_projects).post(create_project))
+        .route("/api/projects/{id}", patch(update_project))
+        .route("/api/projects/{id}/quarter-goals", get(list_project_goals))
+        .route(
+            "/api/projects/{id}/quarter-goal",
+            axum::routing::put(save_current_goal),
+        )
+        .route("/api/project-goals", get(list_current_goals))
         .route("/api/tasks", get(list_tasks).post(create_task))
         .route("/api/tasks/{id}", patch(update_task).delete(delete_task))
         .route("/api/briefing", get(briefing))
@@ -659,7 +953,82 @@ pub fn routes() -> Router<DbPool> {
 
 #[cfg(test)]
 mod tests {
-    use super::TaskUpdate;
+    use super::{TaskUpdate, carried_date, quarter, quarter_start, validate_task_due};
+    use chrono::{Local, NaiveDate, TimeZone, Utc};
+
+    #[test]
+    fn calendar_quarters_change_at_month_and_year_boundaries() {
+        assert_eq!(
+            quarter(NaiveDate::from_ymd_opt(2026, 3, 31).unwrap()),
+            (2026, 1)
+        );
+        assert_eq!(
+            quarter(NaiveDate::from_ymd_opt(2026, 4, 1).unwrap()),
+            (2026, 2)
+        );
+        assert_eq!(
+            quarter(NaiveDate::from_ymd_opt(2026, 7, 1).unwrap()),
+            (2026, 3)
+        );
+        assert_eq!(
+            quarter(NaiveDate::from_ymd_opt(2026, 12, 31).unwrap()),
+            (2026, 4)
+        );
+        assert_eq!(
+            quarter(NaiveDate::from_ymd_opt(2027, 1, 1).unwrap()),
+            (2027, 1)
+        );
+    }
+
+    #[test]
+    fn task_due_date_must_be_in_current_or_later_quarter_this_year() {
+        let today = NaiveDate::from_ymd_opt(2026, 4, 1).unwrap();
+        let local = |month, day| {
+            Local
+                .with_ymd_and_hms(2026, month, day, 12, 0, 0)
+                .unwrap()
+                .with_timezone(&Utc)
+        };
+        assert!(validate_task_due(None, today).is_err());
+        assert!(validate_task_due(Some(local(3, 31)), today).is_err());
+        assert!(validate_task_due(Some(local(4, 1)), today).is_ok());
+        assert!(validate_task_due(Some(local(12, 31)), today).is_ok());
+        assert!(
+            validate_task_due(
+                Some(
+                    Local
+                        .with_ymd_and_hms(2027, 1, 1, 12, 0, 0)
+                        .unwrap()
+                        .with_timezone(&Utc)
+                ),
+                today
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn rollover_preserves_offset_and_clamps_to_shorter_quarters() {
+        let date = |year, month, day| NaiveDate::from_ymd_opt(year, month, day).unwrap();
+        let offset =
+            |due: NaiveDate| due.signed_duration_since(quarter_start(due)).num_days() as i16;
+        assert_eq!(
+            carried_date(offset(date(2026, 2, 15)), date(2026, 4, 1)),
+            date(2026, 5, 16)
+        );
+        assert_eq!(
+            carried_date(offset(date(2025, 12, 31)), date(2026, 1, 1)),
+            date(2026, 3, 31)
+        );
+        assert_eq!(
+            carried_date(offset(date(2025, 12, 31)), date(2026, 7, 1)),
+            date(2026, 9, 30)
+        );
+        assert_eq!(
+            carried_date(offset(date(2025, 10, 10)), date(2026, 7, 1)),
+            date(2026, 7, 10)
+        );
+    }
 
     #[test]
     fn task_update_distinguishes_omitted_fields_from_null_values() {

@@ -31,6 +31,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let database_url = env::var("DATABASE_URL")
         .map_err(|_| io::Error::other("DATABASE_URL doit être définie (voir le README)."))?;
     let pool = api::pool(&database_url)?;
+    api::spawn_quarter_rollover(pool.clone());
     reminders::spawn(pool.clone());
     // Seul le port est configurable : le serveur reste local.
     let port = match env::var("INTENDANT_PORT") {
